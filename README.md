@@ -11,7 +11,7 @@ bash <(curl -sL https://raw.githubusercontent.com/ssfun/Linux_tool/main/onekey.s
 ## Sing-box
 
 ```
-bash <(curl -sL https://raw.githubusercontent.com/ssfun/Linux_tool/main/sing-bx/sing-box.sh)
+bash <(curl -sL https://raw.githubusercontent.com/ssfun/Linux_tool/main/sing-box/sing-box.sh)
 ```
 
 ## FRPS
