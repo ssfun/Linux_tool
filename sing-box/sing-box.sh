@@ -2,8 +2,8 @@
 #####################################################
 # ssfun's Linux Tool
 # Author: ssfun
-# Date: 2026-12-07
-# Version: 3.3.2
+# Date: 2026-09-04
+# Version: 3.3.1
 #####################################################
 
 # 基本定义
@@ -134,6 +134,26 @@ require_dns_server() {
         return 1
     fi
     printf -v "${_var}" '%s' "${_val}"
+}
+
+select_default_dns() {
+    local _var="$1" _choice
+    echo -e "请选择默认 DNS 服务器:"
+    echo -e "  ${green}1.${plain} Cloudflare (1.1.1.1) [默认]"
+    echo -e "  ${green}2.${plain} Google (8.8.8.8)"
+    read -r -p "请输入选择 [1-2, 默认 1]: " _choice
+    case "$(trim_whitespace "${_choice}")" in
+        ""|1|cloudflare|Cloudflare|CLOUDFLARE)
+            printf -v "${_var}" '%s' "cloudflare"
+            ;;
+        2|google|Google|GOOGLE)
+            printf -v "${_var}" '%s' "google"
+            ;;
+        *)
+            LOGE "无效的默认 DNS 选项，请输入 1 (Cloudflare) 或 2 (Google)"
+            return 1
+            ;;
+    esac
 }
 
 require_warp_creds() {
@@ -555,6 +575,7 @@ configuration_sing_box_config() {
     local enable_mixed=false
     local enable_he_ipv6=false
     local enable_he_ss=false
+    local default_dns_server='cloudflare'
     local enable_akile_dns=false
     local akile_dns_server=''
     local warpv6='' warpkey='' warpreserved=''
@@ -601,6 +622,8 @@ configuration_sing_box_config() {
     fi
 
     echo -e "\n${blue}=== DNS 配置 ===${plain}"
+    select_default_dns default_dns_server || return 1
+    LOGI "默认 DNS 服务器: ${default_dns_server}"
     if confirm "是否启用 Akile DNS"; then
         enable_akile_dns=true
         require_dns_server "请输入 Akile DNS server (IP 或域名，不含端口): " akile_dns_server "Akile DNS server" || return 1
@@ -680,6 +703,7 @@ ENABLE_TROJAN=${enable_trojan}
 ENABLE_MIXED=${enable_mixed}
 ENABLE_HE_IPV6=${enable_he_ipv6}
 ENABLE_HE_SS=${enable_he_ss}
+DEFAULT_DNS_SERVER=${default_dns_server}
 ENABLE_AKILE_DNS=${enable_akile_dns}
 AKILE_DNS_SERVER=${akile_dns_server}
 EOF
@@ -710,12 +734,13 @@ json_quote_list() {
 }
 
 _json_udp_dns() {
-    local tag server resolver_json=""
+    local tag server resolver resolver_json=""
     tag="$(json_escape "$1")"
     server="$(json_escape "$2")"
+    resolver="$(json_escape "${3:-cloudflare}")"
     if ! is_ip_address "$2"; then
         resolver_json=",
-                \"domain_resolver\": \"cloudflare\""
+                \"domain_resolver\": \"${resolver}\""
     fi
     cat <<EOF
             {
@@ -796,7 +821,8 @@ generate_dynamic_config() {
     local config_json="${SING_BOX_CONFIG_PATH}/config.json"
     local inbound_tags=() youtube_inbound_tags=() tag
     local dns_servers=() dns_rules=() endpoints=() inbounds=() outbounds=() route_rules=() rule_sets=()
-    local he_dns_server="cloudflare"
+    local default_dns="${default_dns_server:-cloudflare}"
+    local he_dns_server="${default_dns}"
     local endpoints_block="" http_clients_block="" default_http_client_line=""
     local escaped_muser escaped_pswd
 
@@ -806,8 +832,9 @@ generate_dynamic_config() {
     [[ "${enable_openai_dns}" == true ]] && he_dns_server="quad9"
 
     dns_servers+=("$(_json_udp_dns cloudflare 1.1.1.1)")
+    dns_servers+=("$(_json_udp_dns google 8.8.8.8)")
     dns_servers+=("$(_json_udp_dns quad9 9.9.9.9)")
-    [[ "${enable_akile_dns}" == true ]] && dns_servers+=("$(_json_udp_dns akile "${akile_dns_server}")")
+    [[ "${enable_akile_dns}" == true ]] && dns_servers+=("$(_json_udp_dns akile "${akile_dns_server}" "${default_dns}")")
 
     if [[ "${enable_he_ss}" == true ]]; then
         dns_rules+=("$(cat <<EOF
@@ -1116,7 +1143,7 @@ $(json_join "${dns_servers[@]}")
         "rules": [
 $(json_join "${dns_rules[@]}")
         ],
-        "final": "cloudflare"
+        "final": "${default_dns}"
     },
 ${http_clients_block}${endpoints_block}    "inbounds": [
 $(json_join "${inbounds[@]}")
@@ -1126,7 +1153,7 @@ $(json_join "${outbounds[@]}")
     ],
     "route": {
         "default_domain_resolver": {
-            "server": "cloudflare"
+            "server": "${default_dns}"
         },
 ${default_http_client_line}        "rules": [
 $(json_join "${route_rules[@]}")
