@@ -68,19 +68,125 @@ confirm() {
     fi
     [[ "${temp}" == "y" || "${temp}" == "Y" ]]
 }
+trim_whitespace() {
+    local s="${1:-}"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "${s}"
+}
+
+json_escape() {
+    local s="${1:-}"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\t'/\\t}"
+    s="${s//$'\r'/\\r}"
+    s="${s//$'\n'/\\n}"
+    printf '%s' "${s}"
+}
+
+is_ipv4() {
+    local ip="$1" a b c d
+    [[ "${ip}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    IFS='.' read -r a b c d <<< "${ip}"
+    (( 10#${a} <= 255 && 10#${b} <= 255 && 10#${c} <= 255 && 10#${d} <= 255 ))
+}
+
+is_ipv6() {
+    local ip="$1"
+    [[ "${ip}" == *:* && "${ip}" =~ ^[0-9a-fA-F:]+$ ]]
+}
+
+is_ip_address() {
+    is_ipv4 "$1" || is_ipv6 "$1"
+}
+
 require_input() {
-    local prompt="$1" var="$2" err="$3"
-    read -p "${prompt}" "${var}"
-    if [[ -z "${!var}" ]]; then
-        LOGE "${err}"
+    local _prompt="$1" _var="$2" _err="$3"
+    read -r -p "${_prompt}" "${_var}"
+    if [[ -z "${!_var}" ]]; then
+        LOGE "${_err}"
         return 1
     fi
 }
+
+require_port() {
+    local _prompt="$1" _var="$2" _label="$3" _val
+    require_input "${_prompt}" "${_var}" "${_label} 不能为空" || return 1
+    _val="$(trim_whitespace "${!_var}")"
+    if [[ ! "${_val}" =~ ^[0-9]+$ ]] || (( 10#${_val} < 1 || 10#${_val} > 65535 )); then
+        LOGE "${_label} 必须是 1-65535 之间的整数"
+        return 1
+    fi
+    printf -v "${_var}" '%d' "$((10#${_val}))"
+}
+
+require_dns_server() {
+    local _prompt="$1" _var="$2" _label="$3" _val
+    require_input "${_prompt}" "${_var}" "${_label} 不能为空" || return 1
+    _val="$(trim_whitespace "${!_var}")"
+    if [[ "${_val}" == *"://"* || "${_val}" == *"/"* || "${_val}" =~ [[:space:]] ]]; then
+        LOGE "${_label} 格式错误，请输入纯 IP 或域名（不含协议前缀和路径）"
+        return 1
+    fi
+    if ! is_ipv6 "${_val}" && [[ "${_val}" == *:* ]]; then
+        LOGE "${_label} 格式错误，请输入纯 IP 或域名（不含端口）"
+        return 1
+    fi
+    printf -v "${_var}" '%s' "${_val}"
+}
+
 require_warp_creds() {
-    local label="$1"
-    require_input "请输入 ${label}warp ipv6: " "$2" "${label}warp ipv6 不能为空" || return 1
-    require_input "请输入 ${label}warp private key: " "$3" "${label}warp private key 不能为空" || return 1
-    require_input "请输入 ${label}warp reserved: " "$4" "${label}warp reserved 不能为空" || return 1
+    local _label="$1" _v6_var="$2" _key_var="$3" _res_var="$4"
+    local _v6 _key _res _addr _prefix _part _joined_res=""
+    local _parts=() _normalized_res=()
+
+    require_input "请输入 ${_label}warp ipv6 (不带掩码默认 /128): " "${_v6_var}" "${_label}warp ipv6 不能为空" || return 1
+    _v6="$(trim_whitespace "${!_v6_var}")"
+    if [[ "${_v6}" == */* ]]; then
+        _addr="${_v6%/*}"
+        _prefix="${_v6#*/}"
+        if ! is_ipv6 "${_addr}" || [[ ! "${_prefix}" =~ ^[0-9]+$ ]] || (( 10#${_prefix} < 0 || 10#${_prefix} > 128 )); then
+            LOGE "${_label}warp ipv6 格式错误，示例: 2606:4700:110:8000::2/128"
+            return 1
+        fi
+        _v6="${_addr}/$((10#${_prefix}))"
+    else
+        if ! is_ipv6 "${_v6}"; then
+            LOGE "${_label}warp ipv6 格式错误，示例: 2606:4700:110:8000::2/128"
+            return 1
+        fi
+        _v6="${_v6}/128"
+    fi
+    printf -v "${_v6_var}" '%s' "${_v6}"
+
+    require_input "请输入 ${_label}warp private key: " "${_key_var}" "${_label}warp private key 不能为空" || return 1
+    _key="$(trim_whitespace "${!_key_var}")"
+    printf -v "${_key_var}" '%s' "${_key}"
+
+    require_input "请输入 ${_label}warp reserved (逗号分隔整数，如 12,34,56): " "${_res_var}" "${_label}warp reserved 不能为空" || return 1
+    _res="$(trim_whitespace "${!_res_var}")"
+    _res="${_res#\[}"
+    _res="${_res%\]}"
+    _res="$(trim_whitespace "${_res}")"
+    if [[ -z "${_res}" ]]; then
+        LOGE "${_label}warp reserved 格式错误，请输入逗号分隔的 0-255 整数，示例: 12, 34, 56"
+        return 1
+    fi
+    IFS=',' read -r -a _parts <<< "${_res}"
+    for _part in "${_parts[@]}"; do
+        _part="$(trim_whitespace "${_part}")"
+        if [[ ! "${_part}" =~ ^[0-9]+$ ]] || (( 10#${_part} < 0 || 10#${_part} > 255 )); then
+            LOGE "${_label}warp reserved 格式错误，请输入逗号分隔的 0-255 整数，示例: 12, 34, 56"
+            return 1
+        fi
+        _normalized_res+=("$((10#${_part}))")
+    done
+    for _part in "${_normalized_res[@]}"; do
+        [[ -n "${_joined_res}" ]] && _joined_res+=", "
+        _joined_res+="${_part}"
+    done
+    printf -v "${_res_var}" '%s' "${_joined_res}"
 }
 ensure_password() {
     [[ -n "${pswd}" ]] && return 0
@@ -88,9 +194,8 @@ ensure_password() {
 }
 
 normalize_github_proxy() {
-    local proxy="${1:-}"
-    proxy="${proxy#"${proxy%%[![:space:]]*}"}"
-    proxy="${proxy%"${proxy##*[![:space:]]}"}"
+    local proxy
+    proxy="$(trim_whitespace "${1:-}")"
     [[ -z "${proxy}" ]] && return 0
     if [[ "${proxy}" != http://* && "${proxy}" != https://* ]]; then
         proxy="https://${proxy}"
@@ -498,7 +603,7 @@ configuration_sing_box_config() {
     echo -e "\n${blue}=== DNS 配置 ===${plain}"
     if confirm "是否启用 Akile DNS"; then
         enable_akile_dns=true
-        require_input "请输入 Akile DNS server: " akile_dns_server "Akile DNS server 不能为空" || return 1
+        require_dns_server "请输入 Akile DNS server (IP 或域名，不含端口): " akile_dns_server "Akile DNS server" || return 1
         confirm "是否启用 YouTube 规则 (使用 Akile DNS 解析)" && enable_youtube_rule=true
     fi
 
@@ -506,20 +611,20 @@ configuration_sing_box_config() {
 
     if confirm "是否配置 Mixed (SOCKS/HTTP)"; then
         enable_mixed=true
-        require_input "请输入 Mixed 端口: " mport "Mixed 端口不能为空" || return 1
+        require_port "请输入 Mixed 端口: " mport "Mixed 端口" || return 1
         require_input "请输入 Mixed 用户名: " muser "Mixed 用户名不能为空" || return 1
         require_input "请输入 Mixed 密码: " pswd "Mixed 密码不能为空" || return 1
     fi
 
     if confirm "是否配置 Shadowsocks"; then
         enable_ss=true
-        require_input "请输入 Shadowsocks 端口: " sport "Shadowsocks 端口不能为空" || return 1
+        require_port "请输入 Shadowsocks 端口: " sport "Shadowsocks 端口" || return 1
         ensure_password "Shadowsocks" || return 1
     fi
 
     if confirm "是否配置 Trojan"; then
         enable_trojan=true
-        require_input "请输入 Trojan 端口: " tport "Trojan 端口不能为空" || return 1
+        require_port "请输入 Trojan 端口: " tport "Trojan 端口" || return 1
         ensure_password "Trojan" || return 1
     fi
 
@@ -536,7 +641,7 @@ configuration_sing_box_config() {
 
         if confirm "是否配置 HE Shadowsocks"; then
             enable_he_ss=true
-            require_input "请输入 HE Shadowsocks 端口: " he_sport "HE Shadowsocks 端口不能为空" || return 1
+            require_port "请输入 HE Shadowsocks 端口: " he_sport "HE Shadowsocks 端口" || return 1
             ensure_password "HE Shadowsocks" || return 1
         fi
     fi
@@ -605,19 +710,27 @@ json_quote_list() {
 }
 
 _json_udp_dns() {
+    local tag server resolver_json=""
+    tag="$(json_escape "$1")"
+    server="$(json_escape "$2")"
+    if ! is_ip_address "$2"; then
+        resolver_json=",
+                \"domain_resolver\": \"cloudflare\""
+    fi
     cat <<EOF
             {
                 "type": "udp",
-                "tag": "$1",
-                "server": "$2",
-                "server_port": 53
+                "tag": "${tag}",
+                "server": "${server}",
+                "server_port": 53${resolver_json}
             }
 EOF
 }
 
 _json_wg_endpoint() {
-    local tag="$1" name="$2" addr4="$3" addr6="$4" key="$5" listen="$6" peer="$7" reserved="$8" bind="${9:-}"
+    local tag="$1" addr4="$2" addr6="$3" key peer="$5" reserved="$6" bind="${7:-}"
     local bind_json=""
+    key="$(json_escape "$4")"
     [[ -n "${bind}" ]] && bind_json=",
             \"bind_interface\": \"${bind}\""
     cat <<EOF
@@ -625,14 +738,12 @@ _json_wg_endpoint() {
             "type": "wireguard",
             "tag": "${tag}",
             "system": false,
-            "name": "${name}",
             "mtu": 1280,
             "address": [
                 "${addr4}",
                 "${addr6}"
             ],
             "private_key": "${key}",
-            "listen_port": ${listen},
             "peers": [
                 {
                     "address": "${peer}",
@@ -651,26 +762,30 @@ EOF
 }
 
 _json_ss_inbound() {
+    local tag="$1" port="$2" password
+    password="$(json_escape "$3")"
     cat <<EOF
         {
             "type": "shadowsocks",
-            "tag": "$1",
+            "tag": "${tag}",
             "listen": "::",
-            "listen_port": $2,
+            "listen_port": ${port},
             "tcp_fast_open": true,
             "method": "aes-128-gcm",
-            "password": "$3"
+            "password": "${password}"
         }
 EOF
 }
 
 _json_remote_ruleset() {
+    local url
+    url="$(json_escape "$(github_url "${GEOSITE_RULESET_BASE}/geosite-$1.srs")")"
     cat <<EOF
             {
                 "tag": "$1",
                 "type": "remote",
                 "format": "binary",
-                "url": "${GEOSITE_RULESET_BASE}/geosite-$1.srs",
+                "url": "${url}",
                 "update_interval": "1d"
             }
 EOF
@@ -682,7 +797,11 @@ generate_dynamic_config() {
     local inbound_tags=() youtube_inbound_tags=() tag
     local dns_servers=() dns_rules=() endpoints=() inbounds=() outbounds=() route_rules=() rule_sets=()
     local he_dns_server="cloudflare"
-    local endpoints_block=""
+    local endpoints_block="" http_clients_block="" default_http_client_line=""
+    local escaped_muser escaped_pswd
+
+    escaped_muser="$(json_escape "${muser}")"
+    escaped_pswd="$(json_escape "${pswd}")"
 
     [[ "${enable_openai_dns}" == true ]] && he_dns_server="quad9"
 
@@ -722,10 +841,10 @@ EOF
     fi
 
     if [[ "${enable_warp}" == true ]]; then
-        endpoints+=("$(_json_wg_endpoint wg-ep wg0 "${WARP_V4_ADDR}" "${warpv6}" "${warpkey}" 2408 engage.cloudflareclient.com "${warpreserved}")")
+        endpoints+=("$(_json_wg_endpoint wg-ep "${WARP_V4_ADDR}" "${warpv6}" "${warpkey}" engage.cloudflareclient.com "${warpreserved}")")
     fi
     if [[ "${enable_he_ipv6}" == true ]]; then
-        endpoints+=("$(_json_wg_endpoint wg-ep-he wg1 "${warpv4_he}" "${warpv6_he}" "${warpkey_he}" 2409 2606:4700:d0::a29f:c001 "${warpreserved_he}" he-ipv6)")
+        endpoints+=("$(_json_wg_endpoint wg-ep-he "${warpv4_he}" "${warpv6_he}" "${warpkey_he}" 2606:4700:d0::a29f:c001 "${warpreserved_he}" he-ipv6)")
     fi
 
     if [[ "${enable_mixed}" == true ]]; then
@@ -738,8 +857,8 @@ EOF
             "listen_port": ${mport},
             "users": [
                 {
-                    "username": "${muser}",
-                    "password": "${pswd}"
+                    "username": "${escaped_muser}",
+                    "password": "${escaped_pswd}"
                 }
             ]
         }
@@ -761,7 +880,7 @@ EOF
             "users": [
                 {
                     "name": "trojan",
-                    "password": "${pswd}"
+                    "password": "${escaped_pswd}"
                 }
             ],
             "transport": {
@@ -971,6 +1090,17 @@ $(json_join "${endpoints[@]}")
 "
     fi
 
+    if [[ ${#rule_sets[@]} -gt 0 ]]; then
+        http_clients_block='    "http_clients": [
+        {
+            "tag": "direct-http"
+        }
+    ],
+'
+        default_http_client_line='        "default_http_client": "direct-http",
+'
+    fi
+
     cat > "${config_json}" <<EOF
 {
     "log": {
@@ -988,13 +1118,7 @@ $(json_join "${dns_rules[@]}")
         ],
         "final": "cloudflare"
     },
-    "http_clients": [
-        {
-            "tag": "direct-http",
-            "detour": "direct"
-        }
-    ],
-${endpoints_block}    "inbounds": [
+${http_clients_block}${endpoints_block}    "inbounds": [
 $(json_join "${inbounds[@]}")
     ],
     "outbounds": [
@@ -1004,8 +1128,7 @@ $(json_join "${outbounds[@]}")
         "default_domain_resolver": {
             "server": "cloudflare"
         },
-        "default_http_client": "direct-http",
-        "rules": [
+${default_http_client_line}        "rules": [
 $(json_join "${route_rules[@]}")
         ],
         "rule_set": [
